@@ -247,7 +247,7 @@ Gemini can create branches, commits, pull requests, reviews, and Issue comments.
 ## Security by design
 
 - The PAT stays in Cloudflare Secrets and is never sent to Gemini.
-- OAuth supports Dynamic Client Registration with an `mcp-client-v2-*` client ID and derived secret, while remaining compatible with legacy `mcp-client-*` public clients; S256 PKCE is mandatory.
+- OAuth Dynamic Client Registration issues `mcp-client-v2-*` client IDs with server-derived secrets and strictly requires a valid `client_secret` on both `authorization_code` and `refresh_token` grants (`401 invalid_client` if missing or invalid); S256 PKCE is mandatory.
 - Gemini callback origins and paths are restricted to the expected OAuth redirect prefix.
 - `/mcp` and all profile paths require a signed Bearer token issued by the Worker.
 - PIN submissions use Cloudflare Rate Limiting with a 10-attempt, 60-second approximate threshold per source IP.
@@ -315,7 +315,7 @@ npm run dev
 npm run pack:release
 ```
 
-Tests cover OAuth/DCR, client-secret validation and HTTP Basic, mandatory PKCE, callback restrictions, toolsets and multi-path profile routing, optional tool filtering, authorization rate limiting, JSON/SSE normalization, local `gh` MCP safety guardrails, PIN-only rotation, manual client registration, installers, and deployment helpers. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) and [RELEASING.md](RELEASING.md).
+Tests cover OAuth/DCR, strict v2 client-secret enforcement and HTTP Basic, mandatory PKCE, callback restrictions, toolsets and multi-path profile routing, optional tool filtering, authorization rate limiting, JSON/SSE normalization, local stdio MCP safety guardrails, PIN-only rotation, manual client registration, installers, and deployment helpers. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) and [RELEASING.md](RELEASING.md).
 
 ## References
 

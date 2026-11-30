@@ -104,9 +104,11 @@ gemini-github-mcp setup
 
 ```text
 Connector 名称：GitHubDevMCP
-MCP URL：https://gemini-github-mcp-proxy.<你的子域>.workers.dev/mcp
+MCP URL（默认）：https://gemini-github-mcp-proxy.<你的子域>.workers.dev/mcp
+MCP URL（全量）：https://gemini-github-mcp-proxy.<你的子域>.workers.dev/mcp/all
+MCP URL（只读）：https://gemini-github-mcp-proxy.<你的子域>.workers.dev/mcp/readonly
 授权 PIN：<只显示一次>
-GitHub MCP 工具范围：全部（默认透传）
+GitHub MCP Toolsets：default,actions,projects,labels
 ```
 
 > **先保存 PIN。** 它只显示一次，下一步接入 Gemini 时要用。遗失后运行 `gemini-github-mcp setup --pin-only` 重新生成，现有连接不会失效。
@@ -170,7 +172,7 @@ flowchart LR
   end
   web -->|"OAuth 授权 + @GitHubDevMCP"| worker["Cloudflare Worker<br/>OAuth / DCR · Bearer 校验<br/>PAT 注入 · 正文兼容"]
   app -->|"同一 Google 账号复用连接"| worker
-  worker -->|"Bearer + X-MCP-Tools"| mcp["GitHub Remote MCP<br/>api.githubcopilot.com/mcp"]
+  worker -->|"Bearer + X-MCP-Toolsets / X-MCP-Tools"| mcp["GitHub Remote MCP<br/>api.githubcopilot.com/mcp"]
   mcp --> gh[("GitHub<br/>仓库 · Issue · PR · Actions")]
 ```
 
@@ -276,7 +278,7 @@ Issue 协作：
 ## 安全设计
 
 - **PAT 不进入 Gemini。** `GITHUB_PAT` 只保存在 Cloudflare Secret，由 Worker 注入 GitHub Remote MCP。
-- **OAuth 同时支持自动与手动客户端。** DCR 会返回 `mcp-client-v2-*` 客户端 ID 和派生密钥，同时兼容旧 `mcp-client-*` 公共客户端；强制 S256 PKCE，并锁定 Gemini 官方回调前缀。
+- **OAuth 强制客户端密钥与 PKCE。** DCR 返回 `mcp-client-v2-*` 客户端 ID 和服务端派生密钥，`authorization_code` 与 `refresh_token` 换票均强制校验 `client_secret`（缺失或错误返回 `401 invalid_client`）；强制 S256 PKCE，并锁定 Gemini 官方回调前缀。
 - **MCP 端点受签名令牌保护。** `/mcp` 只接受由本 Worker 签发的有效 Bearer token。
 - **授权入口带限流。** PIN 提交使用 Cloudflare Rate Limiting，按来源 IP 配置 `10 次/60 秒` 的边缘近似阈值。
 - **部署凭据不落盘。** `setup` 通过 stdin 上传三个 Cloudflare Secrets；PAT、PIN 与签名密钥不写入仓库或配置文件。
@@ -289,20 +291,24 @@ Issue 协作：
 ```bash
 gemini-github-mcp status
 gemini-github-mcp verify
+gemini-github-mcp setup --toolsets ...
 gemini-github-mcp setup --tools ...
 gemini-github-mcp setup --pin-only
 gemini-github-mcp setup --rotate
+gemini-github-mcp local-mcp
 gemini-github-mcp client --redirect-uri ...
 gemini-github-mcp login
 ```
 
 | 命令 | 作用 |
 |---|---|
-| `gemini-github-mcp status` | 查看本机部署配置（MCP URL、工具范围、配置时间）与线上 `/health` 状态 |
-| `gemini-github-mcp verify` | 验收线上健康检查、OAuth metadata、DCR 和 MCP 鉴权保护 |
-| `gemini-github-mcp setup --tools ...` | 调整暴露给 Gemini 的工具集（保留现有 PIN 与授权，无需重连） |
+| `gemini-github-mcp status` | 查看本机部署配置（多路径 Profile URL、toolsets、工具范围、配置时间）与线上 `/health` 状态 |
+| `gemini-github-mcp verify` | 验收线上健康检查、OAuth metadata、多路径 Profile、DCR 和 MCP 鉴权保护 |
+| `gemini-github-mcp setup --toolsets ...` | 热更新上游 GitHub MCP toolsets（保留现有 Secret、PIN 与授权，无需重连） |
+| `gemini-github-mcp setup --tools ...` | 按单工具名收窄暴露范围（保留现有 PIN 与授权，无需重连） |
 | `gemini-github-mcp setup --pin-only` | 仅轮换授权 PIN，保留 PAT、签名密钥与现有连接 |
 | `gemini-github-mcp setup --rotate` | 轮换 PAT、PIN 与签名密钥，并重新部署 |
+| `gemini-github-mcp local-mcp` | 启动零依赖本地 stdio MCP（`git_remote`、`github_api_read`、`github_api_write`） |
 | `gemini-github-mcp client --redirect-uri ...` | DCR 失败时注册手动 OAuth 客户端 |
 | `gemini-github-mcp login` | 使用内置 Wrangler 登录或切换 Cloudflare 账号 |
 | `gemini-github-mcp verify --url ...` | 验收指定的 Worker 地址 |
@@ -346,7 +352,7 @@ npm run dev
 npm run pack:release
 ```
 
-自动测试覆盖 OAuth/DCR、客户端密钥校验与 HTTP Basic、强制 PKCE、回调限制、全工具透传、可选工具过滤、授权限流、JSON/SSE 文件正文转换、PIN-only 轮换、手动客户端注册、安装器与部署辅助逻辑。发布流程见 [RELEASING.md](RELEASING.md)，常见问题见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md)。
+自动测试覆盖 OAuth/DCR、v2 客户端密钥强制校验与 HTTP Basic、强制 PKCE、回调限制、toolsets 与多路径 Profile 路由、可选工具过滤、授权限流、JSON/SSE 文件正文转换、本地 stdio MCP 安全护栏、PIN-only 轮换、手动客户端注册、安装器与部署辅助逻辑。发布流程见 [RELEASING.md](RELEASING.md)，常见问题见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md)。
 
 ## 参考
 
