@@ -42,7 +42,7 @@ The products are complementary: Antigravity provides the complete local environm
 | Inspect, cancel, or rerun Actions | ✅ with the required PAT permissions |
 | Manage repositories, Secrets, Packages, Discussions, and more | ✅ when exposed upstream and authorized by the PAT |
 
-All upstream GitHub MCP tools are available by default. The GitHub PAT defines repository and resource authority; Gemini selects tools and requests your approval.
+All upstream GitHub MCP tools are available via configurable toolsets and multi-path profiles. The GitHub PAT defines repository and resource authority; Gemini selects tools and requests your approval.
 
 ## Quick start
 
@@ -98,16 +98,9 @@ It will:
 2. Print the PAT creation link, then validate the token you paste;
 3. Generate the 12-digit authorization PIN and signing secret;
 4. Deploy the Worker and upload three Cloudflare Secrets;
-5. Verify the OAuth, DCR, MCP, and authentication endpoints.
+5. Verify the OAuth, DCR, MCP, multi-path profile, and authentication endpoints.
 
-On success, the terminal prints:
-
-```text
-Connector 名称：GitHubDevMCP
-MCP URL：https://gemini-github-mcp-proxy.<your-subdomain>.workers.dev/mcp
-授权 PIN：<shown once>
-GitHub MCP 工具范围：全部（默认透传）
-```
+On success, the terminal prints the default `/mcp`, full `/mcp/all`, and read-only `/mcp/readonly` URLs along with the one-time 12-digit PIN.
 
 > **Save the PIN first.** It is shown only once and you need it in the next step. If you lose it, run `gemini-github-mcp setup --pin-only` to generate a new one without breaking existing connections.
 
@@ -170,7 +163,7 @@ flowchart LR
   end
   web -->|"OAuth grant + @GitHubDevMCP"| worker["Cloudflare Worker<br/>OAuth / DCR · Bearer check<br/>PAT injection · content fix"]
   app -->|"same Google account reuses it"| worker
-  worker -->|"Bearer + X-MCP-Tools"| mcp["GitHub Remote MCP<br/>api.githubcopilot.com/mcp"]
+  worker -->|"Bearer + X-MCP-Toolsets / X-MCP-Tools"| mcp["GitHub Remote MCP<br/>api.githubcopilot.com/mcp"]
   mcp --> gh[("GitHub<br/>repos · Issues · PRs · Actions")]
 ```
 
@@ -186,7 +179,7 @@ flowchart LR
   ci -->|passes| merge["⑥ Review and merge"]
 ```
 
-The Worker supplies the OAuth/DCR and refresh compatibility Gemini needs, keeps the PAT outside Gemini, and converts GitHub text `EmbeddedResource` blocks into content Gemini can read.
+The Worker supplies the OAuth/DCR and refresh compatibility Gemini needs, keeps the PAT outside Gemini, forwards upstream toolset/readonly/insiders headers, and converts GitHub text `EmbeddedResource` blocks into content Gemini can read.
 
 ## Permission model
 
@@ -195,25 +188,46 @@ The Worker supplies the OAuth/DCR and refresh compatibility Gemini needs, keeps 
 | GitHub PAT | Repository scope, resource type, and read/write authority |
 | GitHub Remote MCP | The upstream tools currently available |
 | Gemini | Tool selection and per-action approval |
-| Worker | OAuth, Bearer validation, PAT injection, and file-content compatibility |
+| Worker | OAuth, Bearer validation, PAT injection, profile headers, and file-content compatibility |
 
-A fine-grained PAT with Metadata read, Contents read/write, Issues read/write, and Pull requests read/write is a practical development baseline. Add Workflows write, Actions read/write, or other permissions as needed. Classic PAT scopes work too.
+A fine-grained PAT with Metadata read, Contents read/write, Issues read/write, Pull requests read/write, and Actions read/write is a practical development baseline. Add Workflows write or other permissions as needed. Classic PAT scopes work too.
 
-### Optional tool narrowing
+### Toolsets and multi-path profiles
 
-Use every upstream tool by default, or narrow the tool surface explicitly:
+By default, `setup` enables `default,actions,projects,labels` via `X-MCP-Toolsets`, unlocking Actions, Projects, and Labels while keeping context compact. Update toolsets, readonly, or insiders flags anytime without rotating Secrets or re-authorizing Gemini:
 
 ```bash
+# Enable all upstream GitHub MCP toolsets
+gemini-github-mcp setup --toolsets all
+
+# Mix toolsets or toggle readonly / insiders
+gemini-github-mcp setup --toolsets default,actions,discussions,gists --insiders
+gemini-github-mcp setup --readonly
+
+# Narrow down to individual tool names (or --tools all to reset)
 gemini-github-mcp setup --tools get_file_contents,create_branch,create_or_update_file,create_pull_request
 ```
 
-Restore the complete upstream set:
+A single Worker also exposes multiple profile paths sharing the same OAuth setup:
+
+| MCP Path | Behavior | Best for |
+|---|---|---|
+| `/mcp` | Uses configured toolsets / readonly / insiders defaults | Everyday primary connector |
+| `/mcp/all` | Forces `X-MCP-Toolsets: all` | Full upstream tool surface (Discussions, Governance, Security, etc.) |
+| `/mcp/readonly` | Forces `X-MCP-Readonly: true` | Code reviews and safe investigation |
+| `/mcp/x/<toolset>` | Enables a single upstream toolset (optional `/readonly` or `/insiders`) | Minimal-context dedicated connector (e.g. `/mcp/x/actions/readonly`) |
+
+### Optional desktop companion: zero-dependency local `gh` stdio MCP
+
+For desktop workflows that must touch the local git working tree (`gh pr checkout`), stream large CI logs, or call uncommon `gh api` endpoints without shell-sandbox friction, this package includes a zero-dependency Node.js 22+ local stdio MCP server reusing your host `gh` binary and Keychain auth:
 
 ```bash
-gemini-github-mcp setup --tools all
+gemini-github-mcp local-mcp
+# Or directly: node <repo-path>/scripts/gh-local-mcp.mjs
 ```
 
-Running `setup --tools ...` on an existing deployment (without `--rotate`) updates only the tool scope while preserving your existing PAT, authorization PIN, and Gemini Connector. The selection is stored as non-sensitive local configuration and reused by `setup --rotate`; invalid options are reported immediately.
+- **`gh_read`**: strict read-only allowlist (`run view --log-failed`, `pr checks/diff`, `release list`, read-only `api` GET/GraphQL query), with ANSI stripping, `tail_lines`, and truncation.
+- **`gh_write`**: mutating and workspace commands (`pr checkout`, `release create`, `run rerun`), blocking `auth login/logout/token`.
 
 ## Example workflow
 
@@ -234,7 +248,7 @@ Gemini can create branches, commits, pull requests, reviews, and Issue comments.
 - The PAT stays in Cloudflare Secrets and is never sent to Gemini.
 - OAuth supports Dynamic Client Registration with an `mcp-client-v2-*` client ID and derived secret, while remaining compatible with legacy `mcp-client-*` public clients; S256 PKCE is mandatory.
 - Gemini callback origins and paths are restricted to the expected OAuth redirect prefix.
-- `/mcp` requires a signed Bearer token issued by the Worker.
+- `/mcp` and all profile paths require a signed Bearer token issued by the Worker.
 - PIN submissions use Cloudflare Rate Limiting with a 10-attempt, 60-second approximate threshold per source IP.
 - The authorization page uses `no-store`, CSP, `X-Frame-Options: DENY`, and no-referrer headers.
 
@@ -245,20 +259,24 @@ See [SECURITY.md](SECURITY.md) for the full threat model and token rotation proc
 ```bash
 gemini-github-mcp status
 gemini-github-mcp verify
+gemini-github-mcp setup --toolsets ...
 gemini-github-mcp setup --tools ...
 gemini-github-mcp setup --pin-only
 gemini-github-mcp setup --rotate
+gemini-github-mcp local-mcp
 gemini-github-mcp client --redirect-uri ...
 gemini-github-mcp login
 ```
 
 | Command | Purpose |
 |---|---|
-| `gemini-github-mcp status` | Show local deployment config (MCP URL, tool scope, config time) and live `/health` status |
-| `gemini-github-mcp verify` | Verify live health, OAuth metadata, DCR, and `/mcp` auth protection |
-| `gemini-github-mcp setup --tools ...` | Update exposed GitHub MCP tools without rotating Secrets or breaking Gemini auth |
+| `gemini-github-mcp status` | Show local deployment config (profile URLs, toolsets, tool scope, config time) and live `/health` status |
+| `gemini-github-mcp verify` | Verify live health, OAuth metadata, multi-path profiles, DCR, and `/mcp` auth protection |
+| `gemini-github-mcp setup --toolsets ...` | Update upstream GitHub MCP toolsets without rotating Secrets or breaking Gemini auth |
+| `gemini-github-mcp setup --tools ...` | Narrow exposed GitHub MCP tools without rotating Secrets or breaking Gemini auth |
 | `gemini-github-mcp setup --pin-only` | Rotate only the authorization PIN while preserving the PAT, signing secret, and existing connections |
 | `gemini-github-mcp setup --rotate` | Rotate PAT, PIN, and signing secret and redeploy |
+| `gemini-github-mcp local-mcp` | Start the zero-dependency local `gh` stdio MCP companion for desktop clients |
 | `gemini-github-mcp client --redirect-uri ...` | Register a manual OAuth client when DCR fails |
 | `gemini-github-mcp login` | Log in or switch Cloudflare accounts using bundled Wrangler |
 | `gemini-github-mcp verify --url ...` | Verify a specific Worker URL |
@@ -271,7 +289,7 @@ npm uninstall --global gemini-github-mcp-proxy
 
 ## Design boundaries
 
-- Gemini App focuses on cloud GitHub operations; GitHub Actions and code agents carry the work through local builds and full verification.
+- Gemini App focuses on cloud GitHub operations; GitHub Actions, local `gh-local` MCP, and code agents carry the work through local builds and full verification.
 - Cloudflare Rate Limiting is approximate and scoped by edge location. The random 12-digit PIN, S256 PKCE, and HTTPS remain the primary authentication boundary.
 - Access and refresh tokens are stateless 10-year signed tokens. `setup --pin-only` only changes the authorization PIN; `setup --rotate` rotates `SIGNING_SECRET` and invalidates all existing tokens together.
 - Authorization codes use stateless signatures with a 10-minute lifetime, backed by PKCE and signature validation. This keeps the Worker lightweight and resilient.
@@ -296,7 +314,7 @@ npm run dev
 npm run pack:release
 ```
 
-Tests cover OAuth/DCR, client-secret validation and HTTP Basic, mandatory PKCE, callback restrictions, full tool passthrough, optional tool filtering, authorization rate limiting, JSON/SSE normalization, PIN-only rotation, manual client registration, installers, and deployment helpers. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) and [RELEASING.md](RELEASING.md).
+Tests cover OAuth/DCR, client-secret validation and HTTP Basic, mandatory PKCE, callback restrictions, toolsets and multi-path profile routing, optional tool filtering, authorization rate limiting, JSON/SSE normalization, local `gh` MCP safety guardrails, PIN-only rotation, manual client registration, installers, and deployment helpers. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) and [RELEASING.md](RELEASING.md).
 
 ## References
 

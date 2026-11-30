@@ -20,15 +20,19 @@
 | GitHub PAT | 最终授权边界：仓库、资源类型、读写范围 | 不决定 Gemini 当前想调用哪个工具 |
 | GitHub Remote MCP | 暴露工具及执行对应 API 操作 | 不扩大 PAT 已有权限 |
 | Gemini | 选择工具、提交参数并逐次请求用户许可 | 不接触 PAT |
-| Worker | OAuth、Bearer 校验、PAT 注入、正文兼容 | 不默认增加或削减工具白名单 |
+| Worker | OAuth、Bearer 校验、PAT 注入、Profile 头透传、正文兼容 | 不扩大 PAT 权限边界 |
 
-Worker 默认透传 GitHub Remote MCP 全部工具。需要缩小上下文或主动限制工具集时，用户可显式运行：
+Worker 默认通过 `UPSTREAM_TOOLSETS` 启用 `default,actions,projects,labels`，并支持按需调整 toolsets、只读模式、Insiders 模式或单个工具白名单：
 
 ```bash
+gemini-github-mcp setup --toolsets default,actions,projects,labels
+gemini-github-mcp setup --readonly
 gemini-github-mcp setup --tools tool_a,tool_b
 ```
 
-在已有部署上仅传入 `--tools`（不带 `--rotate`）只会更新 `UPSTREAM_TOOLS`，保留现有三个 Cloudflare Secret 与 Gemini Connector 授权；如需轮换凭据请显式运行 `gemini-github-mcp setup --rotate`。
+在已有部署上仅传入 `--toolsets` / `--tools` / `--readonly` / `--insiders`（不带 `--rotate`）只会更新 Worker 变量，保留现有三个 Cloudflare Secret 与 Gemini Connector 授权；如需轮换凭据请显式运行 `gemini-github-mcp setup --rotate`。
+
+单 Worker 的多路径 Profile（`/mcp`、`/mcp/all`、`/mcp/readonly`、`/mcp/x/<toolset>`）共享同一套 Bearer 令牌校验与 `GITHUB_PAT` 权限边界；`/readonly` 路径会强制向上游注入 `X-MCP-Readonly: true`。
 
 是否允许删除文件、合并 PR、创建或删除仓库、修改 Actions、读取 Secrets 等，由用户选择 PAT 权限并在 Gemini 中确认。任何“推荐权限”都只是起点，不是 Worker 强制限制。
 
@@ -40,11 +44,11 @@ gemini-github-mcp setup --tools tool_a,tool_b
 - Contents：Read and write
 - Issues：Read and write
 - Pull requests：Read and write
+- Actions：Read and write（需要查看或重跑 workflow 时）
 
 按需增加：
 
 - Workflows：修改 `.github/workflows`
-- Actions：读取、取消或重跑 workflow
 - Administration：仓库级管理操作
 - Secrets：管理 Actions/环境 Secret
 - Packages、Discussions、Projects 等：使用对应 MCP 工具时
@@ -52,6 +56,15 @@ gemini-github-mcp setup --tools tool_a,tool_b
 classic PAT 同样可用，实际能力由 `repo`、`workflow`、`read:org`、`project`、`gist` 等 scope 决定。
 
 PAT 是真实凭据。不要提交到仓库、粘贴到聊天、写进命令参数、日志或截图中。
+
+## 本地可选组件（`gemini-github-mcp local-mcp`）安全边界
+
+`scripts/gh-local-mcp.mjs` 仅在用户主动配置为本地桌面端 stdio MCP 时运行，不在 Cloudflare Worker 中执行：
+
+- 使用 `execFile` 直接传参数组调用本机 `gh`，不经过 shell 拼接，避免命令注入。
+- `gh_read` 实行严格只读子命令白名单，禁止写操作、非 GET REST API 请求及 GraphQL `mutation`。
+- `gh_write` 显式禁止 `gh auth login / logout / token / refresh`，防止通过 MCP 导出或篡改本机凭据。
+- 所有调用强制注入 `GH_PROMPT_DISABLED=1` 与输出长度截断，避免交互卡死或上下文溢出。
 
 ## 数据边界
 
@@ -63,7 +76,7 @@ PAT 是真实凭据。不要提交到仓库、粘贴到聊天、写进命令参�
 | OAuth access / refresh token | Gemini 凭据存储；无状态签名令牌 | 是，作为 Bearer token |
 | 仓库文件、Issue、PR、Actions 等 | GitHub；工具调用时经 Worker 转发 | 是，取决于任务内容 |
 
-Provider 配置保存在用户配置目录，只含 Worker URL、MCP URL、Worker 名称、工具范围和部署时间，不含 Secret。
+Provider 配置保存在用户配置目录，只含 Worker URL、MCP URL、Worker 名称、toolsets/工具范围和部署时间，不含 Secret。
 
 ## OAuth 与令牌
 
@@ -96,8 +109,8 @@ Provider 配置保存在用户配置目录，只含 Worker URL、MCP URL、Worke
 - 不要把 Secret 写入 `.dev.vars`、源码、命令参数或 shell 历史。
 - setup 通过 stdin 一次性上传三个 Secrets；PAT 不会进入仓库。
 - 授权页返回 `no-store`、CSP、禁止 iframe 和 no-referrer 响应头。
-- `/mcp` 未认证时返回 RFC 9728 OAuth discovery challenge。
-- Worker 健康检查只返回 Secret 是否齐全，不返回值。
+- `/mcp` 及各多路径 Profile 未认证时均返回对应路径的 RFC 9728 OAuth discovery challenge。
+- Worker 健康检查只返回 Secret 是否齐全与非敏感配置摘要，不返回 Secret 值。
 
 ## 已知限制
 
