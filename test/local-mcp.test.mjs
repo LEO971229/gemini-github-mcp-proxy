@@ -129,7 +129,7 @@ describe("gh-local-mcp", () => {
       method: "tools/list",
     });
     const names = list?.result?.tools?.map((t) => t.name);
-    expect(names).toEqual(["gh_read", "gh_write", "git_remote"]);
+    expect(names).toEqual(["gh_read", "gh_write", "git_remote", "github_api"]);
 
     const blockedRead = await handleRpcMessage({
       jsonrpc: "2.0",
@@ -166,5 +166,20 @@ describe("gh-local-mcp", () => {
     expect(blockedForcePush?.result?.content?.[0]?.text).toContain(
       "Blocked force push to protected branch",
     );
+
+    const blockedPath = await handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: {
+        name: "github_api",
+        arguments: {
+          method: "GET",
+          path: "https://other.invalid/test",
+        },
+      },
+    });
+    expect(blockedPath?.result?.isError).toBe(true);
+    expect(blockedPath?.result?.content?.[0]?.text).toContain("Invalid REST path");
   });
 });

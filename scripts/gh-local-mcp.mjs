@@ -1,6 +1,8 @@
 #!/usr/bin/env node
-import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 
@@ -13,6 +15,7 @@ const PROTOCOL_VERSION = "2024-11-05";
 const DEFAULT_MAX_CHARS = 24_000;
 const HARD_MAX_CHARS = 100_000;
 const DEFAULT_TIMEOUT_MS = 30_000;
+const GITHUB_API_ORIGIN = "https://api.github.com";
 
 const READONLY_TOP_LEVEL = new Set(["status", "search"]);
 
@@ -43,6 +46,7 @@ const BLOCKED_AUTH_SUBCOMMANDS = new Set([
 
 const ALLOWED_GIT_REMOTE_ACTIONS = new Set(["fetch", "pull", "push"]);
 const PROTECTED_BRANCHES = new Set(["main", "master"]);
+const ALLOWED_HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
 
 export function resolveGhBinary(env = process.env) {
   const candidates = [
@@ -70,6 +74,176 @@ export function resolveGitBinary(env = process.env) {
     if (existsSync(candidate)) return candidate;
   }
   return "git";
+}
+
+export function parseGhHostsYamlToken(yamlText, targetHost = "github.com") {
+  const lines = String(yamlText ?? "").split(/\r?\n/);
+  let inTargetHost = false;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+
+    // Top-level host entry (no leading whitespace)
+    if (!/^\s/.test(rawLine) && trimmed.endsWith(":")) {
+      const host = trimmed.slice(0, -1).replace(/^['"]|['"]$/g, "");
+      inTargetHost = host === targetHost;
+      continue;
+    }
+
+    if (!inTargetHost) continue;
+
+    const match = trimmed.match(/^oauth_token\s*:\s*(.+)$/);
+    if (match) {
+      const value = match[1].trim().replace(/^['"]|['"]$/g, "");
+      if (value) return value;
+    }
+  }
+
+  return null;
+}
+
+export function resolveGitHubToken(env = process.env) {
+  const fromEnv = (env.GH_TOKEN || env.GITHUB_TOKEN || "").trim();
+  if (fromEnv) return fromEnv;
+
+  const configDir =
+    env.GH_CONFIG_DIR?.trim() || join(homedir(), ".config", "gh");
+  const hostsFile = join(configDir, "hosts.yml");
+  if (existsSync(hostsFile)) {
+    try {
+      const content = readFileSync(hostsFile, "utf8");
+      const token = parseGhHostsYamlToken(content, "github.com");
+      if (token) return token;
+    } catch {
+      // Fall through to gh auth token fallback
+    }
+  }
+
+  try {
+    const token = execFileSync(resolveGhBinary(env), ["auth", "token"], {
+      encoding: "utf8",
+      timeout: 5_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (token) return token;
+  } catch {
+    // No token available
+  }
+
+  return null;
+}
+
+export function isTrustedRedirectUrl(location) {
+  try {
+    const parsed = new URL(location);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === "api.github.com" ||
+      host.endsWith(".githubusercontent.com") ||
+      host.endsWith(".blob.core.windows.net")
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function validateGitHubApiArgs(argsObj = {}) {
+  const protocol = String(argsObj?.protocol ?? "rest").toLowerCase();
+  if (protocol !== "rest" && protocol !== "graphql") {
+    return {
+      ok: false,
+      reason: `Unsupported protocol: "${protocol}". Use "rest" or "graphql".`,
+    };
+  }
+
+  if (protocol === "graphql") {
+    const graphqlQuery = String(argsObj?.graphql_query ?? "").trim();
+    if (!graphqlQuery) {
+      return {
+        ok: false,
+        reason: "graphql_query is required when protocol is graphql.",
+      };
+    }
+    const variables = argsObj?.variables;
+    if (
+      variables !== undefined &&
+      (typeof variables !== "object" ||
+        variables === null ||
+        Array.isArray(variables))
+    ) {
+      return {
+        ok: false,
+        reason: "variables must be a JSON object.",
+      };
+    }
+    return {
+      ok: true,
+      protocol: "graphql",
+      method: "POST",
+      url: `${GITHUB_API_ORIGIN}/graphql`,
+      body: {
+        query: graphqlQuery,
+        ...(variables ? { variables } : {}),
+      },
+    };
+  }
+
+  const method = String(argsObj?.method ?? "GET").toUpperCase();
+  if (!ALLOWED_HTTP_METHODS.has(method)) {
+    return {
+      ok: false,
+      reason: `Unsupported HTTP method: "${method}". Allowed: GET, POST, PUT, PATCH, DELETE.`,
+    };
+  }
+
+  const rawPath = String(argsObj?.path ?? "").trim();
+  if (
+    !rawPath.startsWith("/") ||
+    rawPath.startsWith("//") ||
+    rawPath.includes("://") ||
+    rawPath.includes("..") ||
+    rawPath.includes("\\") ||
+    rawPath.includes("@") ||
+    /[\s\r\n\0]/.test(rawPath)
+  ) {
+    return {
+      ok: false,
+      reason: `Invalid REST path: "${rawPath}". Must start with "/" and contain no protocol, "..", "@", or whitespace.`,
+    };
+  }
+
+  const url = new URL(`${GITHUB_API_ORIGIN}${rawPath}`);
+  if (url.origin !== GITHUB_API_ORIGIN) {
+    return {
+      ok: false,
+      reason: "Blocked non-GitHub API origin.",
+    };
+  }
+
+  if (argsObj?.query !== undefined) {
+    if (
+      typeof argsObj.query !== "object" ||
+      argsObj.query === null ||
+      Array.isArray(argsObj.query)
+    ) {
+      return { ok: false, reason: "query must be a key-value object." };
+    }
+    for (const [key, value] of Object.entries(argsObj.query)) {
+      if (value !== undefined && value !== null) {
+        url.searchParams.set(key, String(value));
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    protocol: "rest",
+    method,
+    url: url.toString(),
+    body: argsObj?.body,
+  };
 }
 
 function isProtectedBranchRef(token) {
@@ -307,7 +481,7 @@ const TOOLS = [
   {
     name: "gh_read",
     description:
-      "Execute a read-only GitHub CLI (gh) command using the local host gh binary and Keychain authentication. Use for CI logs (gh run view --log-failed), PR checks/diffs, releases, projects, or read-only gh api queries when remote GitHub MCP does not cover the task or is not attached.",
+      "Execute a read-only GitHub CLI (gh) command using the local host gh binary. Note: under macOS Seatbelt sandboxes where Go/trustd TLS is blocked (OSStatus -26276), prefer github_api instead.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -349,7 +523,7 @@ const TOOLS = [
   {
     name: "gh_write",
     description:
-      "Execute a mutating or workspace-changing GitHub CLI (gh) command (e.g. pr create, pr checkout, release create/upload, run rerun, api -X POST). Auth token export/login/logout commands are blocked.",
+      "Execute a mutating or workspace-changing GitHub CLI (gh) command (e.g. pr checkout, release create/upload, run rerun). Auth token export/login/logout commands are blocked. Prefer github_api for API writes if macOS sandbox blocks Go TLS.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -364,7 +538,7 @@ const TOOLS = [
           items: { type: "string" },
           minItems: 1,
           description:
-            'Arguments passed to gh without the leading "gh", e.g. ["pr", "create", "--fill"].',
+            'Arguments passed to gh without the leading "gh", e.g. ["pr", "checkout", "42"].',
         },
         cwd: {
           type: "string",
@@ -382,7 +556,7 @@ const TOOLS = [
   {
     name: "git_remote",
     description:
-      "Run a controlled host git remote sync command (fetch, pull, or push) using the local macOS Keychain / SSH credentials so sandboxed agents can push local commits cleanly. Blocks force-pushing or deleting main/master.",
+      "Run a controlled host git remote sync command (fetch, pull, or push) using local macOS Keychain / SSH credentials so sandboxed agents can push local commits cleanly. Blocks force-pushing or deleting main/master.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -413,6 +587,67 @@ const TOOLS = [
           minimum: 1000,
           maximum: HARD_MAX_CHARS,
           default: DEFAULT_MAX_CHARS,
+        },
+      },
+    },
+  },
+  {
+    name: "github_api",
+    description:
+      "Call GitHub REST or GraphQL API directly using Node.js built-in fetch (in-process TLS, immune to macOS Seatbelt trustd/OSStatus -26276 errors) with credentials from GH_TOKEN, GITHUB_TOKEN, or ~/.config/gh/hosts.yml. Use for creating PRs (POST /repos/{owner}/{repo}/pulls), fetching Actions job logs (GET /repos/{owner}/{repo}/actions/jobs/{job_id}/logs with tail_lines), creating releases, or GraphQL queries.",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        protocol: {
+          type: "string",
+          enum: ["rest", "graphql"],
+          default: "rest",
+          description: 'API protocol: "rest" (default) or "graphql".',
+        },
+        method: {
+          type: "string",
+          enum: ["GET", "POST", "PUT", "PATCH", "DELETE"],
+          default: "GET",
+          description: "HTTP method for REST requests.",
+        },
+        path: {
+          type: "string",
+          description:
+            'GitHub REST API path starting with "/", e.g. "/repos/owner/repo/pulls" or "/repos/owner/repo/actions/jobs/123/logs".',
+        },
+        query: {
+          type: "object",
+          description: "Optional query string parameters for REST requests.",
+        },
+        body: {
+          description: "Optional JSON body for REST write requests.",
+        },
+        graphql_query: {
+          type: "string",
+          description: "GraphQL query or mutation string (when protocol=graphql).",
+        },
+        variables: {
+          type: "object",
+          description: "Optional GraphQL variables object.",
+        },
+        tail_lines: {
+          type: "integer",
+          minimum: 10,
+          maximum: 1000,
+          description:
+            "Optional: keep only the last N lines of text output (recommended for Actions job logs).",
+        },
+        max_chars: {
+          type: "integer",
+          minimum: 1000,
+          maximum: HARD_MAX_CHARS,
+          default: DEFAULT_MAX_CHARS,
+          description: "Maximum characters to return before truncating.",
         },
       },
     },
@@ -453,6 +688,116 @@ function runBinary(binary, args, { cwd, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   });
 }
 
+async function runGitHubApi(argsObj = {}) {
+  const validation = validateGitHubApiArgs(argsObj);
+  if (!validation.ok) {
+    return {
+      isError: true,
+      content: [{ type: "text", text: validation.reason }],
+    };
+  }
+
+  const token = resolveGitHubToken();
+  if (!token) {
+    return {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: "No GitHub token found. Set GH_TOKEN/GITHUB_TOKEN or authenticate via gh (~/.config/gh/hosts.yml).",
+        },
+      ],
+    };
+  }
+
+  const headers = {
+    authorization: `Bearer ${token}`,
+    accept: "application/vnd.github+json",
+    "user-agent": `${SERVER_INFO.name}/${SERVER_INFO.version}`,
+    "x-github-api-version": "2022-11-28",
+  };
+  let body;
+  if (validation.body !== undefined && validation.method !== "GET") {
+    headers["content-type"] = "application/json";
+    body =
+      typeof validation.body === "string"
+        ? validation.body
+        : JSON.stringify(validation.body);
+  }
+
+  try {
+    let response = await fetch(validation.url, {
+      method: validation.method,
+      headers,
+      body,
+      redirect: "manual",
+      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+    });
+
+    if (
+      response.status >= 300 &&
+      response.status < 400 &&
+      response.headers.get("location")
+    ) {
+      const location = response.headers.get("location");
+      if (!isTrustedRedirectUrl(location)) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Blocked redirect to untrusted host (${response.status}).`,
+            },
+          ],
+        };
+      }
+      // Follow single trusted redirect (e.g. Actions job logs) without Authorization header
+      response = await fetch(location, {
+        method: "GET",
+        headers: { "user-agent": `${SERVER_INFO.name}/${SERVER_INFO.version}` },
+        redirect: "manual",
+        signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+      });
+    }
+
+    const rawText = await response.text();
+    let displayText = rawText;
+    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+    if (contentType.includes("application/json") && rawText) {
+      try {
+        displayText = JSON.stringify(JSON.parse(rawText), null, 2);
+      } catch {
+        displayText = rawText;
+      }
+    }
+
+    const formatted = formatOutput(displayText, {
+      maxChars: argsObj?.max_chars,
+      tailLines: argsObj?.tail_lines,
+    });
+
+    return {
+      isError: !response.ok,
+      content: [
+        {
+          type: "text",
+          text: `HTTP ${response.status}\n${formatted || "(empty response)"}`,
+        },
+      ],
+    };
+  } catch (error) {
+    return {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: `GitHub API request failed: ${error instanceof Error ? error.message : String(error)}`,
+        },
+      ],
+    };
+  }
+}
+
 export async function handleToolCall(name, argsObj = {}) {
   const cwd =
     typeof argsObj?.cwd === "string" && argsObj.cwd.trim()
@@ -460,6 +805,10 @@ export async function handleToolCall(name, argsObj = {}) {
       : undefined;
   const maxChars = argsObj?.max_chars;
   const tailLines = argsObj?.tail_lines;
+
+  if (name === "github_api") {
+    return runGitHubApi(argsObj);
+  }
 
   if (name === "git_remote") {
     if (!cwd) {
