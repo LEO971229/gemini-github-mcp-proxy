@@ -41,6 +41,9 @@ const BLOCKED_AUTH_SUBCOMMANDS = new Set([
   "refresh",
 ]);
 
+const ALLOWED_GIT_REMOTE_ACTIONS = new Set(["fetch", "pull", "push"]);
+const PROTECTED_BRANCHES = new Set(["main", "master"]);
+
 export function resolveGhBinary(env = process.env) {
   const candidates = [
     env.GH_BIN,
@@ -53,6 +56,135 @@ export function resolveGhBinary(env = process.env) {
     if (existsSync(candidate)) return candidate;
   }
   return "gh";
+}
+
+export function resolveGitBinary(env = process.env) {
+  const candidates = [
+    env.GIT_BIN,
+    "/opt/homebrew/bin/git",
+    "/usr/local/bin/git",
+    "/usr/bin/git",
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return "git";
+}
+
+function isProtectedBranchRef(token) {
+  const clean = String(token ?? "").replace(/^\+/, "");
+  const target = clean.includes(":") ? clean.split(":").pop() : clean;
+  const stripped = String(target ?? "").replace(/^refs\/heads\//, "");
+  return PROTECTED_BRANCHES.has(stripped);
+}
+
+export function validateGitRemoteArgs(action, rawArgs = []) {
+  if (!ALLOWED_GIT_REMOTE_ACTIONS.has(action)) {
+    return {
+      ok: false,
+      reason: `Unsupported git_remote action: "${action}". Allowed actions: fetch, pull, push.`,
+    };
+  }
+  if (!Array.isArray(rawArgs)) {
+    return {
+      ok: false,
+      reason: "Invalid arguments: args must be a string array.",
+    };
+  }
+  if (rawArgs.some((item) => typeof item !== "string" || item.length === 0)) {
+    return {
+      ok: false,
+      reason: "Invalid arguments: every item in args must be a non-empty string.",
+    };
+  }
+
+  for (const arg of rawArgs) {
+    if (
+      arg === "-c" ||
+      arg === "--config-env" ||
+      arg === "--upload-pack" ||
+      arg === "--receive-pack" ||
+      arg === "--exec" ||
+      arg.startsWith("--upload-pack=") ||
+      arg.startsWith("--receive-pack=") ||
+      arg.startsWith("--exec=") ||
+      arg.startsWith("--config-env=")
+    ) {
+      return { ok: false, reason: `Blocked git option: "${arg}".` };
+    }
+  }
+
+  if (action === "push") {
+    let isForce = false;
+    let isDelete = false;
+    const positionals = [];
+
+    for (const arg of rawArgs) {
+      if (arg === "--mirror") {
+        return { ok: false, reason: "Blocked git push --mirror for safety." };
+      }
+      if (
+        arg === "--force" ||
+        arg === "-f" ||
+        arg === "--force-with-lease" ||
+        arg.startsWith("--force-with-lease=") ||
+        arg === "--force-if-includes"
+      ) {
+        isForce = true;
+        continue;
+      }
+      if (arg === "--delete" || arg === "-d") {
+        isDelete = true;
+        continue;
+      }
+      if (arg.startsWith("-")) continue;
+      if (arg.startsWith("+")) isForce = true;
+      positionals.push(arg);
+    }
+
+    const refspecs = positionals.slice(1);
+    if (isDelete && refspecs.some((ref) => isProtectedBranchRef(ref))) {
+      return {
+        ok: false,
+        reason: "Blocked deleting protected branch (main/master).",
+      };
+    }
+    if (isForce) {
+      if (refspecs.length === 0) {
+        return {
+          ok: false,
+          reason:
+            "Force push requires an explicit non-protected branch refspec (main/master are blocked).",
+        };
+      }
+      if (refspecs.some((ref) => isProtectedBranchRef(ref))) {
+        return {
+          ok: false,
+          reason: "Blocked force push to protected branch (main/master).",
+        };
+      }
+    }
+    return { ok: true, gitArgs: ["push", ...rawArgs] };
+  }
+
+  if (action === "pull") {
+    const hasStrategy = rawArgs.some(
+      (arg) =>
+        arg === "--ff-only" ||
+        arg === "--rebase" ||
+        arg.startsWith("--rebase=") ||
+        arg === "--no-rebase",
+    );
+    return {
+      ok: true,
+      gitArgs: hasStrategy
+        ? ["pull", ...rawArgs]
+        : ["pull", "--ff-only", ...rawArgs],
+    };
+  }
+
+  return { ok: true, gitArgs: ["fetch", ...rawArgs] };
 }
 
 function isGraphqlMutation(query) {
@@ -175,7 +307,7 @@ const TOOLS = [
   {
     name: "gh_read",
     description:
-      "Execute a read-only GitHub CLI (gh) command using the local host gh binary and Keychain authentication. Use for CI logs (gh run view --log-failed), PR checks/diffs, releases, projects, or read-only gh api queries when remote GitHub MCP does not cover the task.",
+      "Execute a read-only GitHub CLI (gh) command using the local host gh binary and Keychain authentication. Use for CI logs (gh run view --log-failed), PR checks/diffs, releases, projects, or read-only gh api queries when remote GitHub MCP does not cover the task or is not attached.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -217,7 +349,7 @@ const TOOLS = [
   {
     name: "gh_write",
     description:
-      "Execute a mutating or workspace-changing GitHub CLI (gh) command (e.g. pr checkout, release create/upload, run rerun, api -X POST). Auth token export/login/logout commands are blocked.",
+      "Execute a mutating or workspace-changing GitHub CLI (gh) command (e.g. pr create, pr checkout, release create/upload, run rerun, api -X POST). Auth token export/login/logout commands are blocked.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -232,7 +364,7 @@ const TOOLS = [
           items: { type: "string" },
           minItems: 1,
           description:
-            'Arguments passed to gh without the leading "gh", e.g. ["pr", "checkout", "42"].',
+            'Arguments passed to gh without the leading "gh", e.g. ["pr", "create", "--fill"].',
         },
         cwd: {
           type: "string",
@@ -247,13 +379,50 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: "git_remote",
+    description:
+      "Run a controlled host git remote sync command (fetch, pull, or push) using the local macOS Keychain / SSH credentials so sandboxed agents can push local commits cleanly. Blocks force-pushing or deleting main/master.",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      required: ["action", "cwd"],
+      properties: {
+        action: {
+          type: "string",
+          enum: ["fetch", "pull", "push"],
+          description: "Remote git sync action to perform.",
+        },
+        args: {
+          type: "array",
+          items: { type: "string" },
+          default: [],
+          description:
+            'Additional arguments passed after the action, e.g. ["-u", "origin", "feat/my-branch"].',
+        },
+        cwd: {
+          type: "string",
+          description: "Absolute path to the local git repository working directory.",
+        },
+        max_chars: {
+          type: "integer",
+          minimum: 1000,
+          maximum: HARD_MAX_CHARS,
+          default: DEFAULT_MAX_CHARS,
+        },
+      },
+    },
+  },
 ];
 
-function runGh(args, { cwd, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
-  const ghBin = resolveGhBinary();
+function runBinary(binary, args, { cwd, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   return new Promise((resolve) => {
     execFile(
-      ghBin,
+      binary,
       args,
       {
         cwd: cwd || process.cwd(),
@@ -263,6 +432,7 @@ function runGh(args, { cwd, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
           ...process.env,
           GH_PROMPT_DISABLED: "1",
           GH_PAGER: "cat",
+          GIT_TERMINAL_PROMPT: "0",
           NO_COLOR: "1",
           CLICOLOR: "0",
         },
@@ -284,15 +454,69 @@ function runGh(args, { cwd, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
 }
 
 export async function handleToolCall(name, argsObj = {}) {
-  const args = argsObj?.args;
-  const cwd = typeof argsObj?.cwd === "string" && argsObj.cwd.trim() ? argsObj.cwd.trim() : undefined;
+  const cwd =
+    typeof argsObj?.cwd === "string" && argsObj.cwd.trim()
+      ? argsObj.cwd.trim()
+      : undefined;
   const maxChars = argsObj?.max_chars;
   const tailLines = argsObj?.tail_lines;
 
+  if (name === "git_remote") {
+    if (!cwd) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: "Invalid arguments: cwd is required for git_remote.",
+          },
+        ],
+      };
+    }
+    const validation = validateGitRemoteArgs(
+      argsObj?.action,
+      argsObj?.args ?? [],
+    );
+    if (!validation.ok) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: validation.reason }],
+      };
+    }
+    const result = await runBinary(resolveGitBinary(), validation.gitArgs, {
+      cwd,
+    });
+    const combined = [
+      result.stdout ? formatOutput(result.stdout, { maxChars }) : "",
+      result.stderr
+        ? `[stderr]\n${formatOutput(result.stderr, { maxChars: 8000 })}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    return {
+      isError: !result.ok,
+      content: [
+        {
+          type: "text",
+          text:
+            combined ||
+            (result.ok ? "(no output)" : `git exited with code ${result.code}`),
+        },
+      ],
+    };
+  }
+
+  const args = argsObj?.args;
   if (!Array.isArray(args) || args.length === 0) {
     return {
       isError: true,
-      content: [{ type: "text", text: "Invalid arguments: args must be a non-empty string array." }],
+      content: [
+        {
+          type: "text",
+          text: "Invalid arguments: args must be a non-empty string array.",
+        },
+      ],
     };
   }
 
@@ -327,10 +551,12 @@ export async function handleToolCall(name, argsObj = {}) {
     };
   }
 
-  const result = await runGh(args, { cwd });
+  const result = await runBinary(resolveGhBinary(), args, { cwd });
   const combined = [
     result.stdout ? formatOutput(result.stdout, { maxChars, tailLines }) : "",
-    result.stderr ? `[stderr]\n${formatOutput(result.stderr, { maxChars: 8000 })}` : "",
+    result.stderr
+      ? `[stderr]\n${formatOutput(result.stderr, { maxChars: 8000 })}`
+      : "",
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -340,7 +566,9 @@ export async function handleToolCall(name, argsObj = {}) {
     content: [
       {
         type: "text",
-        text: combined || (result.ok ? "(no output)" : `gh exited with code ${result.code}`),
+        text:
+          combined ||
+          (result.ok ? "(no output)" : `gh exited with code ${result.code}`),
       },
     ],
   };

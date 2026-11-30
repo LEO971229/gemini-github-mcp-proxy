@@ -5,6 +5,7 @@ import {
   isBlockedWriteGhArgs,
   isReadOnlyGhArgs,
   stripAnsi,
+  validateGitRemoteArgs,
 } from "../scripts/gh-local-mcp.mjs";
 
 describe("gh-local-mcp", () => {
@@ -55,6 +56,52 @@ describe("gh-local-mcp", () => {
     expect(isBlockedWriteGhArgs(["release", "create", "v1.4.0"])).toBe(false);
   });
 
+  it("validates git_remote actions and protects main/master from force push or deletion", () => {
+    expect(validateGitRemoteArgs("fetch", ["origin"])).toEqual({
+      ok: true,
+      gitArgs: ["fetch", "origin"],
+    });
+    expect(validateGitRemoteArgs("pull", ["origin", "main"])).toEqual({
+      ok: true,
+      gitArgs: ["pull", "--ff-only", "origin", "main"],
+    });
+    expect(
+      validateGitRemoteArgs("push", ["-u", "origin", "feat/compose-layout"]),
+    ).toEqual({
+      ok: true,
+      gitArgs: ["push", "-u", "origin", "feat/compose-layout"],
+    });
+    expect(
+      validateGitRemoteArgs("push", [
+        "--force-with-lease",
+        "origin",
+        "feat/compose-layout",
+      ]),
+    ).toEqual({
+      ok: true,
+      gitArgs: ["push", "--force-with-lease", "origin", "feat/compose-layout"],
+    });
+
+    expect(validateGitRemoteArgs("push", ["--force", "origin", "main"]).ok).toBe(
+      false,
+    );
+    expect(validateGitRemoteArgs("push", ["-f", "origin", "master"]).ok).toBe(
+      false,
+    );
+    expect(
+      validateGitRemoteArgs("push", ["origin", "+HEAD:refs/heads/main"]).ok,
+    ).toBe(false);
+    expect(validateGitRemoteArgs("push", ["--force", "origin"]).ok).toBe(false);
+    expect(
+      validateGitRemoteArgs("push", ["--delete", "origin", "main"]).ok,
+    ).toBe(false);
+    expect(validateGitRemoteArgs("push", ["--mirror", "origin"]).ok).toBe(false);
+    expect(
+      validateGitRemoteArgs("fetch", ["--upload-pack=evil", "origin"]).ok,
+    ).toBe(false);
+    expect(validateGitRemoteArgs("reset", ["--hard"]).ok).toBe(false);
+  });
+
   it("strips ANSI codes, tails lines, and truncates overly long outputs", () => {
     expect(stripAnsi("\u001B[31mError\u001B[0m: failed")).toBe("Error: failed");
     const lines = Array.from({ length: 10 }, (_, i) => `line-${i + 1}`).join("\n");
@@ -82,7 +129,7 @@ describe("gh-local-mcp", () => {
       method: "tools/list",
     });
     const names = list?.result?.tools?.map((t) => t.name);
-    expect(names).toEqual(["gh_read", "gh_write"]);
+    expect(names).toEqual(["gh_read", "gh_write", "git_remote"]);
 
     const blockedRead = await handleRpcMessage({
       jsonrpc: "2.0",
@@ -101,5 +148,23 @@ describe("gh-local-mcp", () => {
     });
     expect(blockedWrite?.result?.isError).toBe(true);
     expect(blockedWrite?.result?.content?.[0]?.text).toContain("Blocked command");
+
+    const blockedForcePush = await handleRpcMessage({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: {
+        name: "git_remote",
+        arguments: {
+          action: "push",
+          args: ["--force", "origin", "main"],
+          cwd: "/tmp",
+        },
+      },
+    });
+    expect(blockedForcePush?.result?.isError).toBe(true);
+    expect(blockedForcePush?.result?.content?.[0]?.text).toContain(
+      "Blocked force push to protected branch",
+    );
   });
 });
